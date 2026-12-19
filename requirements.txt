@@ -1,2 +1,2 @@
-streamlit>=1.40
+streamlit>=1.68
 pandas>=2.0

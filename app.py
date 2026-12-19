@@ -3,6 +3,7 @@ import os
 import tempfile
 import uuid
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -74,12 +75,17 @@ with st.sidebar:
                    "No account and no cost.")
 
     st.header("2. Guard limits")
+    usd_to_inr = st.number_input(
+        "USD to INR rate", min_value=50.0, max_value=150.0, value=94.85,
+        step=0.05, format="%.2f",
+        help="Costs are calculated in dollars inside the guard and shown "
+             "in rupees. Change this to today's rate if you like.")
     config = GuardConfig(
         max_steps=st.slider("Max steps", 1, 50, 15),
         max_api_calls=st.slider("Max API calls (model + tool)", 2, 100, 25),
         max_tokens=st.slider("Max tokens", 500, 30000, 6000, step=500),
-        max_cost_usd=st.slider("Max cost (USD)", 0.001, 0.200, 0.050,
-                               step=0.001, format="%.3f"),
+        max_cost_usd=st.slider("Max cost (\u20b9)", 0.10, 20.00, 5.00,
+                               step=0.10, format="%.2f") / usd_to_inr,
         repeat_threshold=st.slider("Identical repeats (A-A-A)", 2, 6, 3),
         cycle_repeats=st.slider("Cycle repeats (A-B-A-B)", 2, 4, 2),
     )
@@ -111,6 +117,16 @@ def make_llm():
     return RealLLM(api_key, model, base_url)
 
 
+def inr(usd):
+    """Dollars (used inside the guard) shown as rupees."""
+    value = usd * usd_to_inr
+    return f"\u20b9{value:,.2f}" if value >= 1 else f"\u20b9{value:.4f}"
+
+
+def percent(part, whole):
+    return 0.0 if whole <= 0 else 100.0 * part / whole
+
+
 db = current_db()
 
 # ---------- scenario buttons ----------
@@ -123,7 +139,7 @@ else:
     st.caption("Mock AI: scripted behaviour, so every run is repeatable.")
 chosen = None
 for column, (key, info) in zip(st.columns(len(SCENARIOS)), SCENARIOS.items()):
-    if column.button(info["label"], use_container_width=True):
+    if column.button(info["label"], width="stretch"):
         chosen = key
     column.caption(NOTES[key])
 
@@ -151,24 +167,47 @@ if chosen:
 
 
 # ---------- result of the latest run ----------
-def metric_card(column, label, value, note=""):
+def metric_card(column, label, value, note="", badge=""):
     with column.container(border=True):
         st.metric(label, value)
+        if badge:
+            st.markdown(badge)
         if note:
             st.caption(note)
 
 
 def usage_chart(last):
-    series = {"With LoopShield": pd.Series(
-        {u["step"]: u["tokens"] for u in last["result"]["usage"]})}
+    """Bar chart: tokens used so far at each step, with the budget line."""
+    with_name = "With LoopShield"
+    without_name = "Without LoopShield (stopped by hand at 50 steps)"
+    rows = [{"Step": u["step"], "Tokens": u["tokens"], "Series": with_name}
+            for u in last["result"]["usage"]]
+    names, colors = [with_name], ["#1f7a5c"]
     if last["compare"]:
-        series["Without LoopShield (stopped by hand at 50 steps)"] = \
-            pd.Series({u["step"]: u["tokens"]
-                       for u in last["compare"]["usage"]})
-    frame = pd.DataFrame(series).sort_index()
-    frame["Token budget"] = last["limit"]
-    frame.index.name = "Step"
-    return frame
+        rows += [{"Step": u["step"], "Tokens": u["tokens"],
+                  "Series": without_name} for u in last["compare"]["usage"]]
+        names.append(without_name)
+        colors.append("#d64545")
+    frame = pd.DataFrame(rows)
+    encode = dict(
+        x=alt.X("Step:O", title="Step"),
+        y=alt.Y("Tokens:Q", title="Tokens used so far (compressed scale)",
+                scale=alt.Scale(type="symlog", constant=500)),
+        color=alt.Color("Series:N", title=None,
+                        scale=alt.Scale(domain=names, range=colors),
+                        legend=alt.Legend(orient="bottom")),
+        tooltip=["Series", "Step", "Tokens"])
+    if int(alt.__version__.split(".")[0]) >= 5:
+        encode["xOffset"] = "Series:N"
+    bars = alt.Chart(frame).mark_bar().encode(**encode)
+    budget = pd.DataFrame({"Tokens": [last["limit"]],
+                           "Label": [f"Token budget ({last['limit']:,})"]})
+    line = alt.Chart(budget).mark_rule(
+        color="#12261f", strokeDash=[6, 4], size=2).encode(y="Tokens:Q")
+    label = alt.Chart(budget).mark_text(
+        align="left", dy=-8, color="#12261f", fontWeight="bold").encode(
+        y="Tokens:Q", text="Label:N", x=alt.value(4))
+    return (bars + line + label).properties(height=380)
 
 
 last = st.session_state.get("last")
@@ -192,7 +231,7 @@ if last:
     metric_card(cols[0], "Steps", res["steps"])
     metric_card(cols[1], "API calls", res["api_calls"])
     metric_card(cols[2], "Tokens", f"{res['tokens']:,}")
-    metric_card(cols[3], "Cost", f"${res['cost']:.5f}")
+    metric_card(cols[3], "Cost", inr(res["cost"]))
 
     if res["status"] == "TERMINATED" and res["mode"] == "real":
         if st.button("Explain this stop with AI"):
@@ -206,21 +245,32 @@ if last:
     st.subheader("With vs without LoopShield")
     if cmp:
         saved = max(0.0, cmp["cost"] - res["cost"])
+        base = cmp["cost"]
+        kept_pct = percent(res["cost"], base)
+        saved_pct = percent(saved, base)
         cols = st.columns(3)
-        metric_card(cols[0], "Without LoopShield", f"${cmp['cost']:.5f}",
+        metric_card(cols[0], "Without LoopShield", inr(base),
                     f"{cmp['steps']} steps, {cmp['tokens']:,} tokens "
-                    "(stopped by hand at 50 steps)")
-        metric_card(cols[1], "With LoopShield", f"${res['cost']:.5f}",
-                    f"{res['steps']} steps, {res['tokens']:,} tokens")
-        metric_card(cols[2], "Cost avoided (measured)", f"${saved:.5f}",
-                    "Same agent, same mock AI, safety net removed.")
+                    "(stopped by hand at 50 steps)",
+                    badge=":gray[**100.0% of cost (baseline)**]")
+        metric_card(cols[1], "With LoopShield", inr(res["cost"]),
+                    f"{res['steps']} steps, {res['tokens']:,} tokens",
+                    badge=f":blue[**{kept_pct:.1f}% of baseline cost**]")
+        metric_card(cols[2], "Cost avoided (measured)", inr(saved),
+                    "Same agent, same mock AI, safety net removed.",
+                    badge=f":green[**{saved_pct:.1f}% efficiency "
+                          "(cost saved)**]")
+        st.caption("Costs use illustrative model prices, converted to "
+                   f"rupees at \u20b9{usd_to_inr:.2f} per US dollar "
+                   "(change it in the sidebar).")
     else:
         st.caption("Live AI runs are not repeated without protection, so "
                    "your free quota is not spent on a runaway.")
     if res["usage"]:
         st.caption("Tokens used so far, step by step. A run that crosses "
-                   "the budget line is stopped.")
-        st.line_chart(usage_chart(last))
+                   "the dashed budget line is stopped. The vertical axis is "
+                   "compressed so small and huge runs both stay visible.")
+        st.altair_chart(usage_chart(last), width="stretch")
 
 # ---------- history ----------
 st.divider()
@@ -230,7 +280,7 @@ cols = st.columns(4)
 metric_card(cols[0], "Total runs", summary["total_runs"])
 metric_card(cols[1], "Blocked loops", summary["blocked_loops"])
 metric_card(cols[2], "Budget stops", summary["budget_stops"])
-metric_card(cols[3], "Estimated cost saved", f"${summary['total_saved']:.4f}")
+metric_card(cols[3], "Estimated cost saved", inr(summary["total_saved"]))
 st.caption("Saved cost is a projection: average cost per step so far, "
            "extended to an assumed 50-step runaway. Prices are illustrative.")
 
